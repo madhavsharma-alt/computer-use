@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<!-- helper.swift finds the mirror's own window by this title. Change both together. -->
+<title>⧉ Screen Bridge</title>
+<style>
+  body { margin: 0; background: #16181d; color: #eceef2; font: 14px system-ui; }
+  header { display: flex; gap: 12px; align-items: center; height: 44px; padding: 0 12px; }
+  select { max-width: 50vw; font: inherit; }
+  #status { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #status.error { color: #ffb4a8; }
+  #stage { position: relative; width: fit-content; margin: 0 auto; }
+  canvas { display: block; max-width: 100vw; max-height: calc(100vh - 48px); }
+  textarea { position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box; margin: 0; padding: 0; border: 0; resize: none; overflow: hidden;
+    background: transparent; color: transparent; caret-color: transparent; cursor: default; outline-offset: 0; }
+  textarea:focus { outline: 2px solid #6ea8fe; }
+</style>
+<header>
+  <label>Showing <select id="target"></select></label>
+  <button id="front">Bring to front</button>
+  <label title="Forward pointer movement without a click, for tooltips and submenus"><input id="hover" type="checkbox"> Send hover</label>
+  <span id="status" role="status">Connecting</span>
+</header>
+<main id="stage">
+  <canvas id="canvas" width="1" height="1"></canvas>
+  <textarea id="screen" aria-label="Mirrored screen. Click, scroll and type here. Control Option Tab leaves it." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+</main>
+<script type="module">
+  const $ = (id) => document.getElementById(id)
+  const [select, front, hover, status, canvas, screen] = ['target', 'front', 'hover', 'status', 'canvas', 'screen'].map($)
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const headers = { authorization: `Bearer ${location.hash.slice(1)}` }
+
+  let shown // { target, region, hash } of the frame on the canvas
+  let frameError = ''
+  let inputError = ''
+
+  function showStatus() {
+    const text = inputError || frameError || (!select.value ? select.length ? 'Choose what to show' : 'Connecting' : shown?.target === select.value ? 'Live' : 'Connecting')
+    if (status.textContent !== text) status.textContent = text
+    front.hidden = !select.value.startsWith('window:')
+    status.classList.toggle('error', Boolean(inputError || frameError))
+  }
+
+  async function api(path, options) {
+    let response
+    try {
+      response = await fetch(path, { ...options, headers })
+    } catch {
+      throw new Error('screen-bridge is not running')
+    }
+    if (response.ok) return response
+    throw new Error((await response.json().catch(() => ({}))).error ?? `Error ${response.status}`)
+  }
+
+  // Targets
+
+  async function loadTargets() {
+    const { windows, screens } = await (await api('targets')).json()
+    const options = [
+      // Unrestricted sessions start empty rather than guessing which app to control.
+      ...(windows.length && screens.length ? [['', 'Choose a window or screen']] : []),
+      ...windows.map((item) => [item.target, `${item.app}: ${item.title || 'untitled'}${item.onscreen ? '' : ' (not visible)'}`]),
+      ...screens.map((item) => [item.target, `Whole screen ${item.width}x${item.height}${item.main ? ' (main)' : ''}`])
+    ]
+    const current = select.value
+    if (JSON.stringify(options) !== select.dataset.options) {
+      select.dataset.options = JSON.stringify(options)
+      select.replaceChildren(...options.map(([value, label]) => new Option(label, value)))
+      if (options.some(([value]) => value === current)) select.value = current
+    }
+    if (!options.length) throw new Error('No window to show. Open the app')
+  }
+
+  async function watchTargets() {
+    for (;;) {
+      // Rebuilding an open list would close it under the user.
+      if (document.activeElement !== select) await loadTargets().catch((error) => { frameError = error.message; showStatus() })
+      await sleep(2000)
+    }
+  }
+
+  // Frames
+
+  async function drawFrame() {
+    const target = select.value
+    if (!target) return
+    const last = shown?.target === target ? shown.hash : ''
+    const response = await api(`frame?target=${target}&last=${last}`)
+    if (response.status === 204) return
+    const bitmap = await createImageBitmap(await response.blob())
+    if (select.value !== target) return
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    canvas.getContext('2d').drawImage(bitmap, 0, 0)
+    bitmap.close()
+    shown = { target, region: response.headers.get('x-region').split(',').map(Number), hash: response.headers.get('x-hash') }
+    canvas.dataset.region = shown.region
+  }
+
+  async function watchFrames() {
+    for (;;) {
+      const started = performance.now()
+      try {
+        await drawFrame()
+        if (select.length) frameError = ''
+      } catch (error) {
+        frameError = error.message
+        await sleep(500)
+      }
+      showStatus()
+      await sleep(Math.max(10, 100 - (performance.now() - started)))
+    }
+  }
+
+  // Input
+
+  const queue = []
+  let sending = false
+
+  async function send(event) {
+    // Points only make sense on the frame the user was looking at.
+    if (!select.value || (event.type !== 'focus' && shown?.target !== select.value)) return
+    const last = queue.at(-1)
+    if (event.type === 'move' && last?.event.type === 'move') last.event = event
+    else if (event.type === 'scroll' && last?.event.type === 'scroll') last.event = { ...event, dx: last.event.dx + event.dx, dy: last.event.dy + event.dy }
+    else if (event.type === 'text' && last?.event.type === 'text' && last.event.text.length < 1000) last.event = { ...event, text: last.event.text + event.text }
+    else queue.push({ target: select.value, event })
+    if (sending) return
+    sending = true
+    while (queue.length) {
+      const { target } = queue[0]
+      const other = queue.findIndex((item) => item.target !== target)
+      const events = queue.splice(0, Math.min(other < 0 ? queue.length : other, 200)).map((item) => item.event)
+      try {
+        await api('input', { method: 'POST', body: JSON.stringify({ target, events }) })
+        inputError = ''
+      } catch (error) {
+        inputError = `Input failed: ${error.message}`
+        queue.length = 0 // later keystrokes assumed the failed step worked
+      }
+      showStatus()
+    }
+    sending = false
+  }
+
+  front.addEventListener('click', () => { inputError = ''; send({ type: 'focus' }) })
+
+  const modifiers = (event) => [event.metaKey && 'cmd', event.shiftKey && 'shift', event.altKey && 'alt', event.ctrlKey && 'ctrl'].filter(Boolean)
+
+  function position(event) {
+    const box = canvas.getBoundingClientRect()
+    const [x, y, width, height] = shown?.region ?? [0, 0, 0, 0]
+    return { x: x + ((event.clientX - box.left) / box.width) * width, y: y + ((event.clientY - box.top) / box.height) * height, modifiers: modifiers(event) }
+  }
+
+  // A plain click is sent whole on release; only real movement starts a drag.
+  let pressed
+  screen.addEventListener('mousedown', (event) => {
+    pressed = { button: ['left', 'middle', 'right'][event.button] ?? 'left', count: Math.min(3, Math.max(1, event.detail)), at: position(event), clientX: event.clientX, clientY: event.clientY, dragging: false }
+  })
+  addEventListener('mousemove', (event) => {
+    if (!pressed) {
+      if (hover.checked && event.target === screen) send({ type: 'move', ...position(event) })
+      return
+    }
+    if (!pressed.dragging) {
+      if (Math.hypot(event.clientX - pressed.clientX, event.clientY - pressed.clientY) < 4) return
+      pressed.dragging = true
+      send({ type: 'down', ...pressed.at, button: pressed.button, count: pressed.count })
+    }
+    send({ type: 'move', ...position(event) })
+  })
+  addEventListener('mouseup', (event) => {
+    if (!pressed) return
+    const { button, count, dragging, at } = pressed
+    pressed = undefined
+    send(dragging ? { type: 'up', ...position(event), button, count } : { type: 'click', ...at, button, count })
+  })
+  screen.addEventListener('contextmenu', (event) => event.preventDefault())
+  screen.addEventListener('dragstart', (event) => event.preventDefault())
+  screen.addEventListener('wheel', (event) => {
+    event.preventDefault()
+    const unit = [1, 16, 400][event.deltaMode]
+    send({ type: 'scroll', ...position(event), dx: event.deltaX * unit, dy: event.deltaY * unit })
+  }, { passive: false })
+
+  // Printable text arrives through 'input', which also covers paste, IME and agent fill().
+  screen.addEventListener('keydown', (event) => {
+    if (event.isComposing || ['Process', 'Dead', 'Unidentified', 'Meta', 'Shift', 'Alt', 'Control', 'CapsLock', 'Fn'].includes(event.key)) return
+    if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) return
+    event.preventDefault()
+    if (event.key === 'Tab' && event.ctrlKey && event.altKey) return select.focus()
+    send({ type: 'key', key: event.key, modifiers: modifiers(event) })
+  })
+  function takeText() {
+    const characters = [...screen.value] // not slice(): it could cut an emoji in half
+    screen.value = ''
+    while (characters.length) send({ type: 'text', text: characters.splice(0, 1000).join('') })
+  }
+  screen.addEventListener('input', (event) => { if (!event.isComposing) takeText() })
+  screen.addEventListener('compositionend', takeText)
+
+  select.addEventListener('change', () => { inputError = ''; select.blur() })
+
+  watchTargets()
+  watchFrames()
+</script>
+</html>

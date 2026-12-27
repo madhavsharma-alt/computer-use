@@ -1,0 +1,29 @@
+{
+  "name": "screen-bridge",
+  "version": "0.1.0",
+  "description": "Mirror any macOS app window, or a whole screen, into a local web page that a browser agent can see and control",
+  "license": "MIT",
+  "repository": "github:madhavsharma-alt/computer-use",
+  "type": "module",
+  "bin": {
+    "screen-bridge": "cli.mjs"
+  },
+  "exports": "./server.mjs",
+  "files": [
+    "cli.mjs",
+    "server.mjs",
+    "helper.mjs",
+    "helper.swift",
+    "index.html"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/server.test.mjs",
+    "test:live": "node --test test/live.test.mjs"
+  }
+}
